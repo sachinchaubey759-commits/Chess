@@ -1,0 +1,568 @@
+#include <ctype.h> // Character classification & conversion: isupper(), islower(), tolower()
+#include <stdio.h>
+#include <stdlib.h> // Standard utility functions: abs(), system()
+#include <string.h>
+
+// ==================================================||
+// SECTION 1: Board Setup, Display & Helper Functions||
+// ==================================================||
+
+// Define white and black like #define
+#define WHITE 0
+#define BLACK 1
+
+// =====================================================================================================================================================
+
+// 8x8 chessboard
+char board[8][8];
+int turn = WHITE;
+
+// =====================================================================================================================================================
+
+// Castling tracking for White [0] and Black [1]
+// if king or rook moves then castling is not allowed
+// When either piece makes its first move, its flag flips from 0 to 1,
+// permanently disqualifying castling for that player.
+int kingMoved[2] = {0, 0};
+int rookMoved[2] = {0, 0};
+
+// =====================================================================================================================================================
+
+// Structure representing a coordinate on the 8x8 chessboard
+struct Position {
+  int r; // Row coordinate (0 to 7)
+  int c; // Column coordinate (0 to 7)
+};
+
+// Caching King coordinates using struct: eliminates 64-square linear searches during check tests.
+struct Position kingPos[2] = {{0, 4}, {7, 4}}; // White King at (0,4), Black King at (7,4)
+
+// =====================================================================================================================================================
+
+// Piece color identifier:
+// isupper() and islower() from <ctype.h> check character case.
+// If isupper(c) is true return WHITE, else if islower(c) is true return BLACK,
+// else return -1 Detects friendly-fire captures and turn ownership with a
+// single comparison instead of multiple separate true/false checks.
+int colorOf(char c) { return isupper(c) ? WHITE : islower(c) ? BLACK : -1; }
+
+// =====================================================================================================================================================
+
+// Initial board setup
+void initBoard(void) {
+  // memset() fills 64 bytes with '.' in one single machine instruction
+  memset(board, '.', sizeof(board));
+
+  char backRank[] =
+      "RNBQKBNR"; // Rook, Knight, Bishop, Queen, King, Bishop, Knight, Rook
+  for (int c = 0; c < 8; c++) {
+    board[0][c] = backRank[c]; // White back rank (Row 1)
+    board[1][c] = 'P';         // White pawns (Row 2)
+    board[6][c] = 'p';         // Black pawns (Row 7)
+    board[7][c] = tolower(
+        backRank[c]); // Black back rank (Row 8).
+                      // tolower() converts uppercase 'R' -> lowercase 'r'
+  }
+
+  turn = WHITE;
+  // memset() resets castling tracking arrays to zero
+  // guarantees that both White and Black castling flags are cleared whenever a new game begins
+  memset(kingMoved, 0, sizeof(kingMoved));
+  memset(rookMoved, 0, sizeof(rookMoved));
+
+  // Initialize King starting coordinates using struct
+  kingPos[WHITE].r = 0;
+  kingPos[WHITE].c = 4;
+  kingPos[BLACK].r = 7;
+  kingPos[BLACK].c = 4;
+}
+
+// =====================================================================================================================================================
+
+// Mapping piece characters to symbols
+char *getPieceSymbol(char piece, int r, int c) {
+  char *keys = "KQRBNPkqrbnp"; // stores characters for white then black pieces.
+  char *symbols[] = {
+      " ♚ ", " ♛ ", " ♜ ", " ♝ ", " ♞ ", " ♟ ", // White
+      " ♔ ", " ♕ ", " ♖ ", " ♗ ", " ♘ ", " ♙ "  // Black
+  };
+
+  // strchr() from <string.h> finds the character in 'keys'.
+  // Finds the first occurrence of the character piece inside the string keys
+  // and store its memory address in match. Pointer arithmetic (match - keys)
+  // gives the direct index.
+
+  /* How this works :
+  Suppose a character "A" is at array index 0 which is stored in memory adress
+  1000 and "B" is Stored in array index 3 and memory adress 1003 Then
+  (1003-1000) = 3 which is the index of "B"
+  */
+
+  char *match = strchr(keys, piece);
+  if (match != NULL) {
+    return symbols[match - keys];
+  }
+  // Alternating checkerboard pattern for empty squares
+  return ((r + c) % 2 == 0) ? "░░░" : "   ";
+}
+
+// =====================================================================================================================================================
+
+// Prints the 8x8 chessboard, auto-flipping perspective based on whose turn it
+// is
+void printBoard(void) {
+  printf("\n╔═══╤═══╤═══╤═══╤═══╤═══╤═══╤═══╗\n");
+  for (int i = 0; i < 8; i++) {
+    int r = (turn == WHITE)
+                ? 7 - i
+                : i; // if it is White's turn, calculate the row index as 7
+                     // minus i to print from the top down, else use i directly
+    printf("║");
+    for (int j = 0; j < 8; j++) {
+      int c = (turn == WHITE)
+                  ? j
+                  : 7 - j; // Flips columns horizontally when Black's turn
+      printf("%s%s", getPieceSymbol(board[r][c], r, c), (j < 7) ? "│" : "");
+    }
+    printf("║ %d\n", r + 1);
+    if (i < 7) {
+      printf("╟───┼───┼───┼───┼───┼───┼───┼───╢\n");
+    }
+  }
+  printf("╚═══╧═══╧═══╧═══╧═══╧═══╧═══╧═══╝\n");
+  printf((turn == WHITE) ? "  A   B   C   D   E   F   G   H  \n\n"
+                         : "  H   G   F   E   D   C   B   A  \n\n");
+}
+
+// =====================================================================================================================================================
+
+// ==================================================||
+// SECTION 2: Piece Movement Rules & Path Validation ||
+// ==================================================||
+
+// Check if straight or diagonal path is clear of obstacles
+int isClear(int r1, int c1, int r2, int c2) {
+  // Step direction (-1, 0, or +1)
+  int dr = (r2 > r1) - (r2 < r1);
+  int dc = (c2 > c1) - (c2 < c1);
+  int r = r1 + dr, c = c1 + dc;
+  while (r != r2 || c != c2) {
+    if (board[r][c] != '.')
+      return 0; // Obstacle found: path is blocked
+    r += dr;
+    c += dc;
+  }
+  return 1; // Path is completely clear
+}
+
+/* How this works :
+Suppose a Bishop moves 4 squares diagonally from c1 (row 0, col 2) to g5 (row 4,
+col 6).
+1. Direction calculation:
+   dr = (4 > 0) - (4 < 0) = (1 - 0) = +1  (step 1 row up)
+   dc = (6 > 2) - (6 < 2) = (1 - 0) = +1  (step 1 col right)
+   So each loop step moves diagonally by (+1, +1).
+2. Path traversal (r += dr, c += dc):
+   Step 1: checks d2 (row 1, col 3)
+   Step 2: checks e3 (row 2, col 4)
+   Step 3: checks f4 (row 3, col 5)
+3. Obstacle outcome:
+   - If ANY square (d2, e3, or f4) has a piece (not '.'), it immediately returns
+0 (BLOCKED!).
+   - If ALL 3 squares are empty ('.'), it reaches g5 (row 4, col 6) and returns
+1 (PATH CLEAR!).
+*/
+
+// =====================================================================================================================================================
+
+// Validate move geometry for each chess piece
+int canPieceMove(int r1, int c1, int r2, int c2) {
+  if (r1 < 0 || r1 > 7 || c1 < 0 || c1 > 7 || r2 < 0 || r2 > 7 || c2 < 0 ||
+      c2 > 7)
+    return 0; // move is out of bounds
+  if (r1 == r2 && c1 == c2)
+    return 0; // moveing to same square is invalid
+
+  char p = board[r1][c1]; // p = Piece at starting square (r1, c1)
+  char d = board[r2][c2]; // d = Destination square (r2, c2)
+
+  // Disallow moving an empty square or landing on one's own piece (friendly
+  // fire)
+  if (p == '.' || colorOf(p) == colorOf(d))
+    return 0;
+
+  // abs() returns the absolute integer (|x|)
+  int dr = abs(r2 - r1);
+  int dc = abs(c2 - c1);
+
+  // Pawns: unified using forward direction (+1 for White, -1 for Black)
+  // dir is direction
+  if (p == 'P' || p == 'p') {
+    int dir = (p == 'P') ? 1 : -1;     // identify color
+    int startRow = (p == 'P') ? 1 : 6; // identify starting row
+    if (c1 == c2 && r2 - r1 == dir && d == '.')
+      return 1; // move one step forward
+    if (c1 == c2 && r1 == startRow && r2 - r1 == 2 * dir &&
+        board[r1 + dir][c1] == '.' && d == '.')
+      return 1; // move two steps forward
+    if (dc == 1 && r2 - r1 == dir && d != '.')
+      return 1; // capture opponent piece
+    return 0;
+  }
+
+  // Knight (L-shape: 2 by 1 or 1 by 2)
+  if (p == 'N' || p == 'n')
+    return (dr == 1 && dc == 2) || (dr == 2 && dc == 1);
+
+  // Bishop (Diagonal: equal horizontal & vertical displacement)
+  if (p == 'B' || p == 'b')
+    return (dr == dc) && isClear(r1, c1, r2, c2);
+
+  // Rook (Straight: strictly horizontal or strictly vertical)
+  if (p == 'R' || p == 'r')
+    return (dr == 0 || dc == 0) && isClear(r1, c1, r2, c2);
+
+  // Queen (Diagonal or straight)
+  if (p == 'Q' || p == 'q')
+    return (dr == dc || dr == 0 || dc == 0) && isClear(r1, c1, r2, c2);
+
+  // King (Moves 1 square in any direction)
+  if (p == 'K' || p == 'k')
+    return dr <= 1 && dc <= 1;
+
+  return 0;
+}
+
+// =====================================================================================================================================================
+
+// ===========================================||
+// SECTION 3: Check, Checkmate & Move Legality||
+// ===========================================||
+
+// Check if a target square is attacked by byPlayer
+int isSquareAttacked(int tr, int tc, int byPlayer) {
+  int pawnDir = (byPlayer == WHITE)
+                    ? 1
+                    : -1; // White pawns attack r+1 and black pawns attack r-1
+  char pawnChar = (byPlayer == WHITE) ? 'P' : 'p'; // identify color of pawn
+
+  for (int r = 0; r < 8;
+       r++) { // Loops through the board looking for pieces owned by byPlayer
+    for (int c = 0; c < 8; c++) {
+      char p = board[r][c];
+      if (colorOf(p) ==
+          byPlayer) {        // If the piece at (r, c) belongs to byPlayer
+        if (p == pawnChar) { // A pawn attacks square (tr, tc) if
+          if (tr == r + pawnDir &&
+              abs(tc - c) ==
+                  1) // piece is one diagonal step away (1 row fwd Left/Right)
+            return 1;
+        } else {
+          char saved = board[tr][tc];
+          board[tr][tc] = (byPlayer == WHITE) ? 'p' : 'P';
+          int can = canPieceMove(r, c, tr, tc);
+          board[tr][tc] = saved;
+          if (can)
+            return 1; // if any other piece than pawn, just replace the enemy
+                      // piece with the attacking piece
+        }
+      }
+    }
+  }
+  return 0; // no enemy piece is there
+}
+
+// =====================================================================================================================================================
+
+// Check if player's King is in Check
+int isInCheck(int player) {
+  return isSquareAttacked(kingPos[player].r, kingPos[player].c, 1 - player);
+} // To check if the opponent (1 - player) has any piece threatening that square
+
+// Validate move legality (rules + king safety simulation)
+int isMoveLegal(int r1, int c1, int r2, int c2) {
+  char p = board[r1][c1];
+  if (colorOf(p) != turn)
+    return 0; // Cannot move opponent's piece or empty square
+  if (!canPieceMove(r1, c1, r2, c2))
+    return 0; // Invalid move obstacle in path
+
+  // Simulate move on board (as in a move where king is still in check after
+  // check is illegal)
+  char saved = board[r2][c2];
+  board[r2][c2] = board[r1][c1];
+  board[r1][c1] = '.';
+
+  // Update King coordinates if King is moving (backup struct position first)
+  struct Position origK = kingPos[turn];
+  if (p == 'K' || p == 'k') {
+    kingPos[turn].r = r2;
+    kingPos[turn].c = c2;
+  }
+
+  int inCheck = isInCheck(turn); // Returns 1 if legal 0 if illegal
+
+  // Revert simulation
+  board[r1][c1] = board[r2][c2];
+  board[r2][c2] = saved;
+  kingPos[turn] = origK; // Restore original King position from struct backup
+
+  return !inCheck;
+}
+
+// Check if player has any legal moves left
+int hasAnyLegalMove(int player) {
+  int oldTurn = turn; // Save original turn
+  turn = player;
+
+  for (int r1 = 0; r1 < 8; r1++) {
+    for (int c1 = 0; c1 < 8; c1++) {
+      if (colorOf(board[r1][c1]) != player)
+        continue; // Only tests moves originating from the player's own active
+                  // pieces To filter out non-player squares to avoid 4,096
+                  // useless loop iterations
+
+      for (int r2 = 0; r2 < 8; r2++) {
+        for (int c2 = 0; c2 < 8; c2++) {
+          if (isMoveLegal(r1, c1, r2, c2)) {
+            turn = oldTurn;
+            return 1; // Found at least one legal move!
+          }
+        }
+      }
+    }
+  }
+  turn = oldTurn;
+  return 0; // Checkmate or Stalemate
+}
+
+// =====================================================================================================================================================
+
+// =======================================================||
+// SECTION 4: Move Execution, Castling, Input & Game Loop ||
+// =======================================================||
+
+// Execute move and track piece movement
+void makeMove(int r1, int c1, int r2, int c2) {
+  char p = board[r1][c1];
+
+  // If King moves permanently disable castling
+  if (p == 'K') {
+    kingMoved[WHITE] = 1;
+    kingPos[WHITE].r = r2;
+    kingPos[WHITE].c = c2;
+  }
+  if (p == 'k') {
+    kingMoved[BLACK] = 1;
+    kingPos[BLACK].r = r2;
+    kingPos[BLACK].c = c2;
+  }
+
+  // If Rook moves permanently disable castling
+  if (r1 == 0 && c1 == 7)
+    rookMoved[WHITE] = 1;
+  if (r1 == 7 && c1 == 7)
+    rookMoved[BLACK] = 1;
+
+  // Move the piece to destination and clear original square
+  board[r2][c2] = p;
+  board[r1][c1] = '.';
+
+  // Pawn promotion: choose Q (Queen), R (Rook), B (Bishop), or N (Knight)
+  if ((p == 'P' && r2 == 7) || (p == 'p' && r2 == 0)) {
+    char choice = 'Q', buf[16];
+    printf(" Promote pawn to (Q = Queen, R = Rook, B = Bishop, N = Knight) "
+           "[default Q]: ");
+    fflush(stdout); // Flush stdout so the prompt displays immediately
+    if (fgets(buf, sizeof(buf), stdin) && strchr("QRBNqrbn", buf[0]))
+      choice = toupper(buf[0]); // Convert user choice to uppercase
+    board[r2][c2] =
+        (p == 'P')
+            ? choice
+            : tolower(choice); // Uppercase for White, lowercase for Black
+  }
+}
+
+// =====================================================================================================================================================
+
+// Unified kingside castling for White and Black
+int tryCastle(void) {
+
+  // Set row, piece characters, and opponent based on active player's turn
+  int r = (turn == WHITE) ? 0 : 7; // Row 0 for White, Row 7 for Black
+  char kChar =
+      (turn == WHITE) ? 'K' : 'k'; // White King ('K') or Black King ('k')
+  char rChar =
+      (turn == WHITE) ? 'R' : 'r'; // White Rook ('R') or Black Rook ('r')
+  int enemy = 1 - turn;            // Opponent player (0 for White, 1 for Black)
+
+  // Rule 1: Neither King nor Rook must have moved previously in the game
+  if (kingMoved[turn] || rookMoved[turn])
+    return 0;
+
+  // Rule 2: Both pieces must still be on their starting home squares
+  if (board[r][4] != kChar || board[r][7] != rChar)
+    return 0;
+
+  // Rule 3: Intervening squares between King and Rook (f-file and g-file) must
+  // be empty
+  if (board[r][5] != '.' || board[r][6] != '.')
+    return 0;
+
+  // Rule 4: King cannot castle out of check, pass through check, or land in
+  // check
+  if (isSquareAttacked(r, 4, enemy) || isSquareAttacked(r, 5, enemy) ||
+      isSquareAttacked(r, 6, enemy))
+    return 0;
+
+  // Execute castling: clear initial squares and place King on g-file and Rook
+  // on f-file
+  board[r][4] = '.';
+  board[r][7] = '.';
+  board[r][6] = kChar; // King moves 2 squares to column 6
+  board[r][5] = rChar; // Rook hops over King to column 5
+
+  // Update cached King coordinates to its new square (row r, col 6)
+  kingPos[turn].r = r;
+  kingPos[turn].c = 6;
+
+  // Mark King and Rook as moved to permanently disable future castling
+  kingMoved[turn] = rookMoved[turn] = 1;
+
+  return 1; // Castling successfully executed
+}
+
+// =====================================================================================================================================================
+
+// User move input: strictly accepts "e2e4" format and "oo" / "OO" for castling
+int parseMove(char *input, int *r1, int *c1, int *r2, int *c2, int *isCastle) {
+  *isCastle = 0;
+
+  // Skip leading non-alphanumeric noise such as accidental spaces, tabs, or
+  // terminal byte artifacts
+  while (*input && !isalnum((unsigned char)*input))
+    input++;
+
+  // Check for kingside castling: strictly "oo" or "OO"
+  if (strncmp(input, "oo", 2) == 0 || strncmp(input, "OO", 2) == 0) {
+    *isCastle = 1;
+    return 1;
+  }
+
+  char a, b;
+  int row1, row2;
+  // sscanf() strictly extracts format (col1, row1, col2, row2)
+  if (sscanf(input, "%c%d%c%d", &a, &row1, &b, &row2) == 4) {
+    *c1 = tolower(a) - 'a'; // Convert column letter ('a'-'h') to index (0-7)
+    *r1 = row1 - 1;         // Convert rank number (1-8) to index (0-7)
+    *c2 = tolower(b) -
+          'a'; // Convert destination column letter ('a'-'h') to index (0-7)
+    *r2 = row2 - 1; // Convert destination rank number (1-8) to index (0-7)
+
+    // Validate that all coordinates are within 0 to 7
+    if (*r1 >= 0 && *r1 < 8 && *c1 >= 0 && *c1 < 8 && *r2 >= 0 && *r2 < 8 &&
+        *c2 >= 0 && *c2 < 8) {
+      int homeRow = (turn == WHITE) ? 0 : 7;
+      if (*r1 == homeRow && *c1 == 4 && *r2 == homeRow && *c2 == 6) {
+        *isCastle = 1;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int main() {
+  // system() from <stdlib.h> runs the Windows command to enable UTF-8 console
+  // output
+  system("chcp 65001 > nul"); // without this chess pieces look like corrupted
+                              // letters (Used Help of AI for Symbols)
+
+  char input[64];
+  int r1, c1, r2, c2, isCastle;
+
+  while (1) {
+    initBoard();
+
+    printf("*****************************************\n");
+    printf("                  CHESS                  \n");
+    printf("*****************************************\n");
+    printf(" White pieces: ♚ ♛ ♜ ♝ ♞ ♙\n");
+    printf(" Black pieces: ♔ ♕ ♖ ♗ ♘ ♟\n");
+    printf(" Moves: e2e4 (from square to destination)\n");
+    printf(" Castle: oo or OO | Exit: quit\n");
+    printf("*****************************************\n");
+
+    while (1) {
+      int inCheck = isInCheck(turn);
+      int hasMoves = hasAnyLegalMove(turn);
+
+      // Checkmate or Stalemate
+      if (!hasMoves) {
+        printBoard();
+        printf("************************************************\n");
+        if (inCheck) {
+          printf("  CHECKMATE! %s WINS! CONGRATULATIONS!       \n",
+                 (turn == WHITE) ? "BLACK" : "WHITE");
+        } else {
+          printf("  STALEMATE! THE GAME IS A DRAW!                \n");
+        }
+        printf("************************************************\n\n");
+        break;
+      }
+
+      printBoard();
+
+      if (inCheck) { // Check
+        printf(" >>> CHECK! %s King is under attack! <<<\n",
+               (turn == WHITE) ? "White" : "Black");
+      }
+
+      printf(" %s's turn (%s pieces): ", (turn == WHITE) ? "White" : "Black",
+             (turn == WHITE) ? "White" : "Black");
+      fflush(stdout);
+
+      if (fgets(input, sizeof(input), stdin) == NULL)
+        break;
+
+      // strncmp() checks if the user entered "quit", "exit", or "q"
+      if (strncmp(input, "quit", 4) == 0 || strncmp(input, "exit", 4) == 0 ||
+          strncmp(input, "q\n", 2) == 0) {
+        printf("\n Game ended.\n\n");
+        break;
+      }
+
+      if (!parseMove(input, &r1, &c1, &r2, &c2, &isCastle)) {
+        printf(" >>> Invalid format! Use notation like e2e4 or oo. <<<\n");
+        continue;
+      }
+
+      if (isCastle) {
+        if (!tryCastle()) {
+          printf(" >>> Castling not allowed right now! <<<\n");
+          continue;
+        }
+      } else {
+        if (!isMoveLegal(r1, c1, r2, c2)) {
+          printf(" >>> Illegal move! Try again. <<<\n");
+          continue;
+        }
+        makeMove(r1, c1, r2, c2);
+      }
+
+      turn = 1 - turn;
+    }
+
+    printf(" Would you like to play again? (1 = Yes, 2 = Quit): ");
+    fflush(stdout);
+    if (fgets(input, sizeof(input), stdin) == NULL || input[0] != '1') {
+      printf("\n Thanks for playing! Press Enter to exit...\n");
+      fflush(stdout);
+      // getchar() waits for a keypress before console window closes
+      getchar();
+      break;
+    }
+    printf("\n Starting new game...\n\n");
+  }
+  return 0;
+}
